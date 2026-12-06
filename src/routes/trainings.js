@@ -19,23 +19,70 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // ------------------------------------------------------------
 router.get('/', async (req, res) => {
   try {
-    let query = `SELECT t.*, g.name AS group_name
-                 FROM training_sessions t
-                 JOIN farmer_groups g ON t.farmer_group_id = g.id`;
     const params = [];
+    const conditions = [];
 
     if (!req.scope.unrestricted) {
       if (req.scope.groupIds.length === 0) return res.json([]);
-      query += ' WHERE t.farmer_group_id = ANY($1)';
       params.push(req.scope.groupIds);
+      conditions.push(`t.farmer_group_id = ANY($${params.length})`);
     }
-    query += ' ORDER BY t.activity_date DESC';
+    if (req.query.project) {
+      params.push(req.query.project);
+      conditions.push(`g.project_name = $${params.length}`);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const { rows } = await pool.query(query, params);
+    const { rows } = await pool.query(
+      `SELECT t.*,
+              to_char(t.activity_date, 'YYYY-MM-DD') AS activity_date,
+              g.name AS group_name,
+              g.project_name AS project_name,
+              COALESCE(d.name, gd.name) AS district_name,
+              COUNT(a.id)::int AS attendee_count,
+              COUNT(a.id) FILTER (WHERE b.gender = 'female')::int AS female_count,
+              COUNT(a.id) FILTER (WHERE b.gender = 'male')::int AS male_count
+       FROM training_sessions t
+       JOIN farmer_groups g ON t.farmer_group_id = g.id
+       LEFT JOIN districts d ON d.id = t.district_id
+       LEFT JOIN districts gd ON gd.id = g.district_id
+       LEFT JOIN training_attendance a ON a.training_session_id = t.id
+       LEFT JOIN beneficiaries b ON b.id = a.beneficiary_id
+       ${where}
+       GROUP BY t.id, g.name, g.project_name, d.name, gd.name
+       ORDER BY t.activity_date DESC, t.created_at DESC
+       LIMIT 1000`,
+      params
+    );
     res.json(rows);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Server error fetching training sessions' });
+  }
+});
+
+// Who attended one farmer-group training.
+router.get('/:id/attendees', async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Invalid id' });
+  try {
+    const session = await pool.query('SELECT farmer_group_id FROM training_sessions WHERE id = $1', [req.params.id]);
+    if (!session.rows[0]) return res.status(404).json({ error: 'Training not found' });
+    if (!req.scope.unrestricted && !req.scope.groupIds.includes(session.rows[0].farmer_group_id)) {
+      return res.status(403).json({ error: 'You do not have access to this training' });
+    }
+    const { rows } = await pool.query(
+      `SELECT b.id, b.full_name, b.gender, b.phone,
+              a.is_pwd_snapshot AS is_pwd, a.is_refugee_snapshot AS is_refugee, a.signed
+       FROM training_attendance a
+       JOIN beneficiaries b ON b.id = a.beneficiary_id
+       WHERE a.training_session_id = $1
+       ORDER BY b.full_name`,
+      [req.params.id]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error fetching attendees' });
   }
 });
 
@@ -105,19 +152,52 @@ router.get('/agent', requireRole(...TRAINING_ROLES), async (req, res) => {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const { rows } = await pool.query(
       `SELECT s.*,
+              to_char(s.activity_date, 'YYYY-MM-DD') AS activity_date,
+              (SELECT name FROM districts dd WHERE dd.id = s.district_id) AS district_name,
               u.full_name AS recorded_by_name,
               (SELECT COUNT(*) FROM agent_training_attendance a
                 WHERE a.agent_training_session_id = s.id)::int AS attendee_count
        FROM agent_training_sessions s
        LEFT JOIN users u ON u.id = s.recorded_by
        ${where}
-       ORDER BY s.activity_date DESC`,
+       ORDER BY s.activity_date DESC, s.created_at DESC`,
       params
     );
     res.json(rows);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Server error fetching agent trainings' });
+  }
+});
+
+// Which village agents attended one village-agent training.
+router.get('/agent/:id/attendees', requireRole(...TRAINING_ROLES), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Invalid id' });
+  try {
+    const session = await pool.query(
+      'SELECT project_name, recorded_by FROM agent_training_sessions WHERE id = $1',
+      [req.params.id]
+    );
+    const s = session.rows[0];
+    if (!s) return res.status(404).json({ error: 'Training not found' });
+    if (req.user.projectNames !== null && !req.user.projectNames.includes(s.project_name)) {
+      return res.status(403).json({ error: 'You do not have access to this training' });
+    }
+    if (req.user.role === 'super_agent' && s.recorded_by !== req.user.id) {
+      return res.status(403).json({ error: 'You do not have access to this training' });
+    }
+    const { rows } = await pool.query(
+      `SELECT u.id, u.full_name, u.phone
+       FROM agent_training_attendance a
+       JOIN users u ON u.id = a.agent_id
+       WHERE a.agent_training_session_id = $1
+       ORDER BY u.full_name`,
+      [req.params.id]
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error fetching attendees' });
   }
 });
 
