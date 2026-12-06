@@ -14,6 +14,7 @@ const uploadRoutes = require('./routes/upload');
 const radioRoutes = require('./routes/radio');
 
 const app = express();
+app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(cors()); // tighten to specific origins (dashboard domain) before production launch
