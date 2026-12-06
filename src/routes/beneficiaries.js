@@ -11,9 +11,9 @@ router.get('/', async (req, res) => {
   const page = Math.max(parseInt(req.query.page) || 1, 1);
   const limit = Math.min(parseInt(req.query.limit) || 50, 200);
   const offset = (page - 1) * limit;
-  const { search, groupId, districtId, isRefugee, hasDisability } = req.query;
+  const { search, groupId, districtId, isRefugee, hasDisability, ungrouped } = req.query;
 
-  const conditions = ['active_in_group = true'];
+  const conditions = ['b.active_in_group = true'];
   const params = [];
   let idx = 1;
 
@@ -21,39 +21,52 @@ router.get('/', async (req, res) => {
     if (req.scope.groupIds.length === 0) {
       return res.json({ data: [], page, limit, total: 0 });
     }
-    conditions.push(`farmer_group_id = ANY($${idx++})`);
+    conditions.push(`b.farmer_group_id = ANY($${idx++})`);
     params.push(req.scope.groupIds);
   }
   if (groupId) {
-    conditions.push(`farmer_group_id = $${idx++}`);
+    conditions.push(`b.farmer_group_id = $${idx++}`);
     params.push(groupId);
   }
   if (districtId) {
-    conditions.push(`district_id = $${idx++}`);
+    conditions.push(`b.district_id = $${idx++}`);
     params.push(districtId);
   }
   if (isRefugee !== undefined) {
-    conditions.push(`is_refugee = $${idx++}`);
+    conditions.push(`b.is_refugee = $${idx++}`);
     params.push(isRefugee === 'true');
   }
   if (hasDisability !== undefined) {
-    conditions.push(`has_disability = $${idx++}`);
+    conditions.push(`b.has_disability = $${idx++}`);
     params.push(hasDisability === 'true');
   }
+  if (ungrouped === 'true') {
+    // people still sitting in a "GOAL - Ungrouped (District)" holding group
+    conditions.push('fg.is_placeholder = true');
+  }
   if (search) {
-    conditions.push(`full_name ILIKE $${idx++}`);
+    conditions.push(`b.full_name ILIKE $${idx++}`);
     params.push(`%${search}%`);
   }
 
   const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
   try {
-    const countResult = await pool.query(`SELECT COUNT(*) FROM beneficiaries ${whereClause}`, params);
+    const countResult = await pool.query(
+      `SELECT COUNT(*) FROM beneficiaries b
+       LEFT JOIN farmer_groups fg ON b.farmer_group_id = fg.id
+       ${whereClause}`,
+      params
+    );
     const dataResult = await pool.query(
-      `SELECT id, full_name, gender, date_of_birth, is_refugee, has_disability,
-              district_id, farmer_group_id, phone, registered_at
-       FROM beneficiaries ${whereClause}
-       ORDER BY registered_at DESC
+      `SELECT b.id, b.full_name, b.gender, b.date_of_birth, b.is_refugee, b.has_disability,
+              b.district_id, b.farmer_group_id, b.phone, b.registered_at,
+              fg.name AS group_name, fg.project_name AS project_name,
+              COALESCE(fg.is_placeholder, false) AS is_ungrouped
+       FROM beneficiaries b
+       LEFT JOIN farmer_groups fg ON b.farmer_group_id = fg.id
+       ${whereClause}
+       ORDER BY b.registered_at DESC
        LIMIT $${idx++} OFFSET $${idx++}`,
       [...params, limit, offset]
     );
@@ -209,7 +222,8 @@ router.post(
     if (!b.farmerGroupId && !b.farmerGroupName) {
       return res.status(400).json({ error: 'A farmer group is required' });
     }
-        // The group decides the project, so people can only register participants into
+
+    // The group decides the project, so people can only register participants into
     // groups that belong to the project(s) they are assigned to.
     if (b.farmerGroupId && !req.scope.unrestricted && !req.scope.groupIds.includes(b.farmerGroupId)) {
       return res.status(403).json({ error: 'You cannot register participants into a group outside your projects' });
@@ -299,6 +313,49 @@ router.post(
     }
   }
 );
+
+// Move a participant into a (real) group. Used to give a group to people who were imported
+// into a "GOAL - Ungrouped (District)" holding group. Both the current group and the new
+// group must be visible to the person, and must belong to the same project.
+router.patch('/:id/group', requireRole('agent', 'super_agent', 'program_officer', 'admin'), async (req, res) => {
+  const { farmerGroupId } = req.body;
+  if (!farmerGroupId) return res.status(400).json({ error: 'Please choose a group' });
+
+  try {
+    const current = await pool.query(
+      `SELECT b.farmer_group_id, fg.project_name
+       FROM beneficiaries b LEFT JOIN farmer_groups fg ON b.farmer_group_id = fg.id
+       WHERE b.id = $1`,
+      [req.params.id]
+    );
+    if (!current.rows[0]) return res.status(404).json({ error: 'Beneficiary not found' });
+
+    if (!req.scope.unrestricted && !req.scope.groupIds.includes(current.rows[0].farmer_group_id)) {
+      return res.status(403).json({ error: 'You do not have access to this record' });
+    }
+
+    const target = await pool.query(
+      'SELECT id, name, project_name, is_placeholder FROM farmer_groups WHERE id = $1',
+      [farmerGroupId]
+    );
+    if (!target.rows[0]) return res.status(404).json({ error: 'Group not found' });
+    if (!req.scope.unrestricted && !req.scope.groupIds.includes(target.rows[0].id)) {
+      return res.status(403).json({ error: 'You cannot move participants into a group outside your projects' });
+    }
+    if (target.rows[0].project_name !== current.rows[0].project_name) {
+      return res.status(400).json({ error: 'The group must belong to the same project as the participant' });
+    }
+
+    await pool.query(
+      'UPDATE beneficiaries SET farmer_group_id = $1 WHERE id = $2',
+      [farmerGroupId, req.params.id]
+    );
+    res.json({ message: 'Group updated', groupName: target.rows[0].name });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error changing group' });
+  }
+});
 
 router.patch('/:id/remove-from-group', requireRole('agent', 'super_agent', 'program_officer', 'admin'), async (req, res) => {
   try {

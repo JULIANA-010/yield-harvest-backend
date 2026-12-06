@@ -4,8 +4,11 @@ const pool = require('../config/db');
  * Visibility rules:
  *  - admin: sees everything, every project.
  *  - program_officer: sees every farmer group in the project(s) they are assigned to.
- *  - super_agent: sees the farmer groups they manage, in their assigned projects.
- *  - agent: inherits the groups of the super agent they report to, in their assigned projects.
+ *  - super_agent: sees the farmer groups they manage, in their assigned projects. They also see
+ *    groups that were imported by an administrator (including the "Ungrouped" holding groups)
+ *    when the group is in their own district.
+ *  - agent: inherits the groups of the super agent they report to, in their assigned projects,
+ *    plus administrator-imported groups in their own district.
  *
  * A person assigned to no project sees nothing.
  *
@@ -33,17 +36,20 @@ async function attachScope(req, res, next) {
         'SELECT id FROM farmer_groups WHERE project_name = ANY($1)',
         [projects]
       ));
-    } else if (role === 'super_agent') {
-      ({ rows } = await pool.query(
-        'SELECT id FROM farmer_groups WHERE managed_by = $1 AND project_name = ANY($2)',
-        [id, projects]
-      ));
-    } else if (role === 'agent') {
+    } else if (role === 'super_agent' || role === 'agent') {
       // regular agents inherit their supervising super agent's groups
-      const ownerId = supervisorId || id;
+      const ownerId = role === 'agent' ? supervisorId || id : id;
+      const me = await pool.query('SELECT district_id FROM users WHERE id = $1', [id]);
+      const myDistrict = me.rows[0] ? me.rows[0].district_id : null;
       ({ rows } = await pool.query(
-        'SELECT id FROM farmer_groups WHERE managed_by = $1 AND project_name = ANY($2)',
-        [ownerId, projects]
+        `SELECT g.id FROM farmer_groups g
+         WHERE g.project_name = ANY($2)
+           AND (
+             g.managed_by = $1
+             OR ($3::int IS NOT NULL AND g.district_id = $3
+                 AND g.managed_by IN (SELECT id FROM users WHERE role = 'admin'))
+           )`,
+        [ownerId, projects, myDistrict]
       ));
     } else {
       rows = [];
