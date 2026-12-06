@@ -12,6 +12,7 @@ const demoRoutes = require('./routes/demos');
 const projectRoutes = require('./routes/projects');
 const uploadRoutes = require('./routes/upload');
 const radioRoutes = require('./routes/radio');
+const activityRoutes = require('./routes/activities');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -40,6 +41,7 @@ app.use('/api/demos', demoRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/radio', radioRoutes);
+app.use('/api/activities', activityRoutes);
 
 // central error handler
 app.use((err, req, res, next) => {
