@@ -104,6 +104,104 @@ async function usersHaveStatus() {
   return usersHasStatusColumn;
 }
 
+// The register of village agents who have been trained (imported from the attendance register).
+router.get('/agents-trained', requireRole(...TRAINING_ROLES), async (req, res) => {
+  try {
+    if (!req.scope.unrestricted && !(req.scope.projectNames || []).includes('GOAL')) {
+      return res.json([]);
+    }
+    const { rows } = await pool.query(
+      `SELECT ${AGENT_COLS}
+       FROM village_agent_records
+       ORDER BY district_name, full_name`
+    );
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error fetching trained village agents' });
+  }
+});
+
+// Clean up and validate the fields of a trained-agent record (used by add and edit).
+function cleanAgentRecord(b) {
+  const text = (v) => (v === undefined || v === null || String(v).trim() === '' ? null : String(v).trim());
+  const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+  const out = {
+    full_name: text(b.full_name),
+    gender: text(b.gender) ? String(b.gender).trim().toLowerCase() : null,
+    date_of_birth: text(b.date_of_birth),
+    phone: text(b.phone),
+    id_type: text(b.id_type),
+    id_number: text(b.id_number) ? String(b.id_number).trim().toUpperCase() : null,
+    district_name: text(b.district_name),
+    subcounty: text(b.subcounty),
+    parish: text(b.parish),
+    village: text(b.village),
+    is_pwd: b.is_pwd === true || b.is_pwd === 'true',
+    venue: text(b.venue),
+    facilitators: text(b.facilitators),
+    training_dates: Array.isArray(b.training_dates)
+      ? [...new Set(b.training_dates.map((d) => String(d).trim()).filter(Boolean))].sort()
+      : [],
+  };
+  if (!out.full_name) return { error: 'Name is required' };
+  if (out.gender && !['male', 'female'].includes(out.gender)) return { error: 'Gender must be male or female' };
+  if (out.date_of_birth && !dateRe.test(out.date_of_birth)) return { error: 'Date of birth must look like 2001-03-26' };
+  if (out.training_dates.some((d) => !dateRe.test(d))) return { error: 'Training dates must look like 2026-11-23' };
+  return { value: out };
+}
+
+const AGENT_COLS = `id, full_name, gender, to_char(date_of_birth, 'YYYY-MM-DD') AS date_of_birth,
+  phone, id_type, id_number, district_name, subcounty, parish, village, is_pwd, venue, facilitators,
+  project_name,
+  (SELECT COALESCE(array_agg(to_char(d, 'YYYY-MM-DD') ORDER BY d), '{}')
+     FROM unnest(training_dates) AS d) AS training_dates`;
+
+router.post('/agents-trained', requireRole(...TRAINING_ROLES), async (req, res) => {
+  const { value, error } = cleanAgentRecord(req.body || {});
+  if (error) return res.status(400).json({ error });
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO village_agent_records
+         (full_name, gender, date_of_birth, phone, id_type, id_number, district_name, subcounty,
+          parish, village, is_pwd, training_dates, venue, facilitators)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::date[],$13,$14)
+       RETURNING ${AGENT_COLS}`,
+      [value.full_name, value.gender, value.date_of_birth, value.phone, value.id_type, value.id_number,
+       value.district_name, value.subcounty, value.parish, value.village, value.is_pwd,
+       value.training_dates, value.venue, value.facilitators]
+    );
+    res.status(201).json(rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error adding the village agent' });
+  }
+});
+
+router.patch('/agents-trained/:id', requireRole(...TRAINING_ROLES), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ error: 'Invalid id' });
+  const { value, error } = cleanAgentRecord(req.body || {});
+  if (error) return res.status(400).json({ error });
+  try {
+    const { rows } = await pool.query(
+      `UPDATE village_agent_records SET
+         full_name=$1, gender=$2, date_of_birth=$3, phone=$4, id_type=$5, id_number=$6,
+         district_name=$7, subcounty=$8, parish=$9, village=$10, is_pwd=$11,
+         training_dates=$12::date[], venue=$13, facilitators=$14
+       WHERE id=$15
+       RETURNING ${AGENT_COLS}`,
+      [value.full_name, value.gender, value.date_of_birth, value.phone, value.id_type, value.id_number,
+       value.district_name, value.subcounty, value.parish, value.village, value.is_pwd,
+       value.training_dates, value.venue, value.facilitators, req.params.id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'Village agent not found' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error saving the village agent' });
+  }
+});
+
 // The list of village agents a field officer can pick attendees from.
 router.get('/agent-roster', requireRole(...TRAINING_ROLES), async (req, res) => {
   try {
